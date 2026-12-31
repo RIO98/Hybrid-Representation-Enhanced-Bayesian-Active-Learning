@@ -11,30 +11,21 @@ from bal.utils.image_processor import ImageProcess
 
 
 class Inferencer:
-    """
-    Inference class for running model predictions on given image paths.
+    """Batched Monte Carlo Dropout inferencer for 3D medical image volumes."""
 
-    :param root: Root directory for the images.
-    :param save_dir: Path to save the output images.
-    :param image_paths: List of paths to the input images.
-    :param model: Model to be used for inference.
-    :param snapshot: Snapshot of the model's state dictionary.
-    :param gpu_id: GPU id for running the model.
-    :param mc_iteration: Number of Monte Carlo iterations.
-    :param clip_range: Range for clipping pixel values.
-    :param is_skin: Boolean indicating whether the output is skin mask.
-    """
-
-    def __init__(self,
-                 save_dir,
-                 image_paths,
-                 model,
-                 snapshot,
-                 gpu_id=0,
-                 mc_iteration=10,
-                 clip_range=(0, 1000),
-                 is_skin=False):
-
+    def __init__(
+        self,
+        save_dir,
+        image_paths,
+        model,
+        snapshot,
+        gpu_id=0,
+        mc_iteration=10,
+        clip_range=(0, 1000),
+        is_skin=False,
+        batch_size=16,
+        use_amp=False,
+    ):
         self.save_dir = save_dir
         self.image_paths = image_paths
         self.model = model
@@ -43,56 +34,54 @@ class Inferencer:
         self.mc_iteration = mc_iteration
         self.clip_range = clip_range
         self.is_skin = is_skin
+        self.batch_size = max(1, int(batch_size))
+        self.use_amp = bool(use_amp)
 
     def run(self):
-        model = MCSampler(self.model,
-                          mc_iteration=self.mc_iteration,
-                          activation=partial(torch.softmax, dim=1),
-                          reduce_mean=partial(torch.argmax, dim=1),
-                          reduce_var=partial(torch.mean, dim=1))
-        model.load_state_dict(torch.load(self.snapshot))
-        print(f"Loaded a snapshot model: {self.snapshot}")
+        use_cuda = torch.cuda.is_available() and self.gpu_id >= 0
+        device = torch.device(f"cuda:{self.gpu_id}" if use_cuda else "cpu")
 
-        device = torch.device(self.gpu_id)
-        model.to(device)
-        model.eval()
+        model = MCSampler(
+            self.model,
+            mc_iteration=self.mc_iteration,
+            activation=partial(torch.softmax, dim=1),
+            reduce_mean=partial(torch.argmax, dim=1),
+            reduce_var=partial(torch.mean, dim=1),
+        )
+        model.load_state_dict(torch.load(self.snapshot, map_location=device))
+        model.to(device).eval()
+        print(f"Loaded checkpoint: {self.snapshot}")
 
         for image_path in tqdm.tqdm(self.image_paths):
-            self._predict(image_path, model)
+            self._predict(image_path, model, device, use_cuda)
 
-    def _predict(self, volume_file, model):
-        spliter = os.path.sep
+    def _predict(self, volume_file, model, device, use_cuda):
+        patient = volume_file.split(os.sep)[-2]
+        filename, file_ext = os.path.splitext(os.path.basename(volume_file))
+        volume, header = MetaImage.read(volume_file)
+        if volume.ndim != 3:
+            raise ValueError(f"Expected a 3D volume, got shape {volume.shape}")
 
-        patient = volume_file.split(spliter)[-2]  # NOTE: Ad-hoc
-        _, file_ext = os.path.splitext(volume_file)
-        filename = volume_file.split(spliter)[-1].replace(file_ext, "")  # NOTE: Ad-hoc
-        volume, h = MetaImage.read(volume_file)
-        assert len(volume.shape) == 3, "Get 2D volume!"
-        print(f"# patient ID: {patient}")
-        print(f"-- number of slices: {len(volume)}")
+        # Normalize the entire volume once and run batched slice inference.
+        norm_vol = ImageProcess.clip_and_norm(volume, *self.clip_range).astype(np.float32, copy=False)
+        n_slices = norm_vol.shape[0]
+        labels_list = []
+        uncert_list = []
 
-        device = torch.device(self.gpu_id)
+        with torch.inference_mode(), torch.cuda.amp.autocast(enabled=(self.use_amp and use_cuda)):
+            for start in range(0, n_slices, self.batch_size):
+                batch_np = norm_vol[start : start + self.batch_size, np.newaxis, :, :]
+                batch_tensor = torch.from_numpy(batch_np).to(device, non_blocking=True)
+                label, uncert = model(batch_tensor)
+                labels_list.append(label.cpu().numpy())
+                uncert_list.append(uncert.cpu().numpy())
 
-        with torch.no_grad():
-            labels, uncertainty = [], []
-            for idx in range(len(volume)):
-                image = volume[idx]
-                image = ImageProcess.clip_and_norm(image, *self.clip_range)
-                image_tensor = torch.from_numpy(image[np.newaxis, np.newaxis]).type(torch.FloatTensor)
-                image_tensor = image_tensor.to(device)
-                label, uncert = model(image_tensor)
-                labels.append(np.squeeze(label.cpu().numpy()))
-                uncertainty.append(np.squeeze(uncert.cpu().numpy()))
-
-        labels = np.asarray(labels).astype(np.int16)
-        uncertainty = np.asarray(uncertainty).astype(np.float32)
+        labels = np.concatenate(labels_list, axis=0).astype(np.int16, copy=False)
+        uncertainty = np.concatenate(uncert_list, axis=0).astype(np.float32, copy=False)
 
         pred_save_dir = os.path.join(self.save_dir, patient)
         os.makedirs(pred_save_dir, exist_ok=True)
-        print("Save predicted label")
-        h["CompressedData"] = True
-        MetaImage.write(os.path.join(pred_save_dir, f"{filename}_pred{file_ext}"), labels, h)
-
+        header["CompressedData"] = True
+        MetaImage.write(os.path.join(pred_save_dir, f"{filename}_pred{file_ext}"), labels, header)
         if not self.is_skin:
-            print("Save uncertainty")
-            MetaImage.write(os.path.join(pred_save_dir, f"{filename}_uncert{file_ext}"), uncertainty, h)
+            MetaImage.write(os.path.join(pred_save_dir, f"{filename}_uncert{file_ext}"), uncertainty, header)

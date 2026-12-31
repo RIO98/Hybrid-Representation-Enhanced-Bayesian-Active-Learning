@@ -11,12 +11,18 @@ from bal.data.io.image_file_handler import ImageFileHandler
 
 
 class BaseEvaluator(metaclass=ABCMeta):
-    def __init__(self, pt: str, threshold: float,
-                 test_root: str,
-                 bank_root: str,
-                 ref_root: str,
-                 mode: str = "testing",
-                 n_classes: int = 5):
+    """Base evaluator computing case-wise Dice or uncertainty metrics."""
+
+    def __init__(
+        self,
+        pt: str,
+        threshold: float,
+        test_root: str,
+        bank_root: str,
+        ref_root: str,
+        mode: str = "testing",
+        n_classes: int = 5,
+    ):
         self.patient = pt
         self.mode = mode
         self.test_root = test_root
@@ -27,50 +33,38 @@ class BaseEvaluator(metaclass=ABCMeta):
 
     @staticmethod
     def load_test_slices(paths, data_type=np.uint8):
-        """Load test labels from the given paths."""
         lbls = []
         for path in paths:
             tmp_lbl, _ = ImageFileHandler.load_image(path)
-            assert tmp_lbl.shape[-1] == 1, "Index not in the last dimension!"
-            lbls.append(tmp_lbl)
-        lbl_vol = np.asarray(lbls).astype(data_type).squeeze()
-
-        return lbl_vol
+            if tmp_lbl.shape[-1] != 1:
+                raise ValueError(f"Expected singleton last dimension in {path}, got {tmp_lbl.shape}")
+            lbls.append(tmp_lbl[..., 0])
+        return np.asarray(lbls, dtype=data_type)
 
     def calculate_dc(self):
-        dice_coef = list()
         test_paths = natsorted(glob(os.path.join(self.test_root, self.patient, "image_*_pred.mha")))
         ref_paths = natsorted(glob(os.path.join(self.ref_root, self.patient, "label_*.mha")))
-        assert len(test_paths) == len(ref_paths), f"Missing slices in case {self.patient}"
-        print(f"Number of prediction slices for case {self.patient}: {len(test_paths)}")
+        if len(test_paths) != len(ref_paths):
+            raise AssertionError(f"Slice count mismatch in case {self.patient}")
 
-        test_lbl, ref_lbl = self.load_test_slices(test_paths), self.load_test_slices(ref_paths)
-        lbl_class = len(np.unique(ref_lbl))  # label class plus background
-        assert lbl_class == self.n_classes, f"Missing roi in case {self.patient}"
-        for i in range(1, lbl_class):
-            dice_coef.append(dc((test_lbl == i), (ref_lbl == i)))
+        test_lbl = self.load_test_slices(test_paths)
+        ref_lbl = self.load_test_slices(ref_paths)
+        n_unique = len(np.unique(ref_lbl))
+        if n_unique != self.n_classes:
+            raise AssertionError(f"Expected {self.n_classes} classes in case {self.patient}, got {n_unique}")
 
-        dice_coef.append(np.average(dice_coef))
-
+        dice_coef = [dc(test_lbl == cls_idx, ref_lbl == cls_idx) for cls_idx in range(1, n_unique)]
+        dice_coef.append(float(np.mean(dice_coef)))
         return dice_coef
 
     @abstractmethod
     def get_uncertainty(self):
-        raise NotImplementedError("get_uncertainty() is not implemented!")
+        raise NotImplementedError()
 
     def run(self):
-        """Run the active iterator."""
+        index = [self.patient.replace("_label", "")]
         if self.mode == "testing":
-            dice = self.calculate_dc()
-            return pd.DataFrame(
-                data=[dice],
-                columns=list(range(self.n_classes))[1:] + ["all"],
-                index=[self.patient.replace("_label", "")]
-            )
-        elif self.mode == "databank":
-            uncert = self.get_uncertainty()
-            return pd.DataFrame(
-                data=[uncert],
-                columns=["all"],
-                index=[self.patient.replace("_label", "")]
-            )
+            return pd.DataFrame(data=[self.calculate_dc()], columns=list(range(1, self.n_classes)) + ["all"], index=index)
+        if self.mode == "databank":
+            return pd.DataFrame(data=[self.get_uncertainty()], columns=["all"], index=index)
+        raise ValueError(f"Unsupported mode: {self.mode}")
