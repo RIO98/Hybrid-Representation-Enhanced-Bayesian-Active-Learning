@@ -1,4 +1,9 @@
 # Bayesian Active Learning in MSK Segmentation
+
+[![IJCARS 2024](https://img.shields.io/badge/Springer-IJCARS%202024-blue)](https://link.springer.com/article/10.1007/s11548-024-03065-7)
+[![arXiv](https://img.shields.io/badge/arXiv-2307.13986-b31b1b.svg)](https://arxiv.org/abs/2307.13986)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 This is a PyTorch implementation for the paper "Hybrid Representation-Enhanced Sampling 
 for Bayesian Active Learning in Musculoskeletal Segmentation of Lower Extremities."
 * Workflow of our BAL framework.
@@ -71,7 +76,10 @@ A modified version based on [here](https://github.com/yuta-hi/pytorch_bayesian_u
 ## Getting Started
 ### Installation
 - Install PyTorch and dependencies from https://pytorch.org/
-- For other requirements, see [requirements.txt](requirements.txt).
+- Install remaining dependencies:
+  ```bash
+  pip install -r requirements.txt
+  ```
 
 ## Examples
 ### Thyroid Segmentation
@@ -91,11 +99,43 @@ The dataset consists of 15186 ultrasound images from 16 patients,
 split into 1:10:2:3 for the training set, unlabeled pool, validation set, and testing set, respectively.
 ```
 python examples/us_thyroid_segmentation/preprocess.py # download the dataset and convert label format
-run run_BayesianAL_atuo_US.sh # run the BAL framework with specified acquisition strategies.
+bash run_BayesianAL_auto_US.sh # run the BAL framework on a Slurm + Singularity cluster
 ```
 <p align="center">
   <img src="figures/thyroid_example.jpg" width="600">
 </p>
+
+> **Note on `run_BayesianAL_auto_US.sh`:** This script is configured for **Slurm + Singularity** clusters (edit `simg_path`, `project_dir`, and `node` before running). For a **single local GPU**, run the three steps directly (example for stage 1):
+>
+> ```bash
+> EXP_DIR=./examples/us_thyroid_segmentation/preprocessed
+> COMMON=volume/seed_0/4layer/simi_mi
+>
+> # 1. Train Bayesian U-Net
+> python train_bcnn_w_valid.py \
+>   --data_root ${EXP_DIR}/us_thyroid \
+>   --train_patients ${EXP_DIR}/experiments/${COMMON}/id-list_trial-1_training-0.txt \
+>   --valid_patients ${EXP_DIR}/experiments/${COMMON}/id-list_trial-1_validation-0.txt \
+>   --model_save_dir ${EXP_DIR}/logs/${COMMON}/stage1_iter5000 \
+>   --iteration 5000 --valid_freq 500 --n_classes 2 --loss_func focal --n_layers 4 --seed 0
+>
+> # 2. Predict on unlabeled pool ("databank")
+> python test.py \
+>   --data_root ${EXP_DIR}/us_thyroid \
+>   --slice_list ${EXP_DIR}/experiments/${COMMON}/id-list_trial-1_databank-0.txt \
+>   --pred_save_dir ${EXP_DIR}/results/${COMMON}/stage1_iter5000/databank \
+>   --model_save_dir ${EXP_DIR}/logs/${COMMON}/stage1_iter5000 \
+>   --n_layers 4 --n_classes 2
+>
+> # 3. Select new samples via hybrid representation-enhanced BAL
+> python bayesian_al_methods_vol.py \
+>   --stage 1 --mode databank --method simi_mi --exp volume --seed 0 --n_layers 4 \
+>   --coef 0.5 --iteration 5000 --increment 1 --buffer_size 6 --n_classes 2 \
+>   --image_root ${EXP_DIR}/us_thyroid \
+>   --pred_save_root ${EXP_DIR}/results/${COMMON}/stage1_iter5000 \
+>   --eval_save_root ${EXP_DIR}/eval/${COMMON} \
+>   --txt_save_root ${EXP_DIR}/experiments/${COMMON}
+> ```
 
 ## Performance
 ### T-1 weighted MRI dataset (5-class)
@@ -108,7 +148,7 @@ run run_BayesianAL_atuo_US.sh # run the BAL framework with specified acquisition
   <img src="figures/mr_4layer_dice_var_lineplot_ver2.jpg" width="600">
 </p>
 
-### CT dataset ((23-class))
+### CT dataset (23-class)
 * Coronal views
 <p align="center">
   <img src="figures/ct_dataset.jpg" width="600">
@@ -123,6 +163,9 @@ run run_BayesianAL_atuo_US.sh # run the BAL framework with specified acquisition
   <img src="figures/table.png" width="500">
 </p>
 
+## Supplementary Material
+- `ESM_2.zip` contains the paper's Electronic Supplementary Material with raw case-wise and volume-wise DSC/RAC evaluation spreadsheets (`raw_dsc_rac_data/`).
+
 ## Cite this work
 ```
 @article{li2024hybrid,
@@ -131,7 +174,8 @@ run run_BayesianAL_atuo_US.sh # run the BAL framework with specified acquisition
   journal={International Journal of Computer Assisted Radiology and Surgery},
   pages={1--10},
   year={2024},
-  publisher={Springer}
+  publisher={Springer},
+  doi={10.1007/s11548-024-03065-7}
 }
 ```
 
