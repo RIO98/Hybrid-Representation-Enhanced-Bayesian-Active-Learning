@@ -2,7 +2,7 @@ six
 pandas
 scipy
 scikit-image
-scikit_learn
+scikit-learn
 numpy
 medpy
 connected-components-3d
@@ -14,4 +14,6 @@ openpyxl
 matplotlib
 seaborn
 tensorboardX
-torch==1.13
+torch>=1.13
+torchinfo
+pydicom
