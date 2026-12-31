@@ -8,8 +8,8 @@ from itertools import chain
 import numpy as np
 import pandas as pd
 
-from bal.evaluator.volume import ActiveEvaluator, ACTIVE_SELECTORS
-from bal.utils.utils import multiprocess_agent, get_init_parameter_names, read_lines, write_txt
+from bal.evaluator.volume import ACTIVE_SELECTORS, ActiveEvaluator
+from bal.utils.utils import get_init_parameter_names, multiprocess_agent, read_lines, write_txt
 
 
 def active_iterator(*args):
@@ -17,7 +17,7 @@ def active_iterator(*args):
 
 
 def get_args():
-    parser = argparse.ArgumentParser(description="Bayesian Active Learning Iterator")
+    parser = argparse.ArgumentParser(description="Volume-wise Bayesian active learning selector")
     parser.add_argument("--method", type=str, required=True)
     parser.add_argument("--stage", type=int, required=True)
     parser.add_argument("--n_layers", type=int, required=True)
@@ -37,15 +37,16 @@ def get_args():
     parser.add_argument("--img_vmin", type=int, default=0)
     parser.add_argument("--img_vmax", type=int, default=255)
     parser.add_argument("--iteration", type=int, default=100000)
-    parser.add_argument("--eval_save_root", type=str, default=r"./")
-    parser.add_argument("--image_root", type=str, default=r"./")
-    parser.add_argument("--txt_save_root", type=str, default=r"./")
-    parser.add_argument("--pred_save_root", type=str, default=r"./")
+    parser.add_argument("--eval_save_root", type=str, default="./")
+    parser.add_argument("--image_root", type=str, default="./")
+    parser.add_argument("--txt_save_root", type=str, default="./")
+    parser.add_argument("--pred_save_root", type=str, default="./")
     return parser.parse_args()
 
 
 def class_initializer(cls, args):
-    parameter_names = get_init_parameter_names(cls)
+    """Instantiate cls using only the keys accepted by its __init__ signature."""
+    parameter_names = set(get_init_parameter_names(cls))
     return cls(**{k: v for k, v in args.items() if k in parameter_names})
 
 
@@ -61,65 +62,60 @@ def databank_mode(args, in_args, exp_n, prev_bank_cases, prev_train_cases):
     df.to_excel(os.path.join(in_args.eval_save_root, f"{exp_n.split('_')[1]}_databank.xlsx"))
 
     df = df.sort_values(by=["all"], ascending=False)
-    buffer_cases = list(df.head(in_args.buffer_size).index.values)
-    uncertainties = list(df.head(in_args.buffer_size).values)
-    print(f"Pick {in_args.increment} cases from the buffer cases: {len(buffer_cases)}")
-    parameters = OrderedDict([
-        ("file_root", in_args.image_root),
-        ("buffer_cases", buffer_cases),
-        ("n_outputs", in_args.increment),
-        ("bank_paths", prev_bank_cases),
-        ("train_paths", prev_train_cases),
-        ("coef", in_args.coef),
-        ("clip", in_args.clip),
-        ("img_vmin", in_args.img_vmin),
-        ("img_vmax", in_args.img_vmax),
-        ("uncertainty", uncertainties),
-    ])
+    top_df = df.head(in_args.buffer_size)
+    buffer_cases = list(top_df.index.values)
+    uncertainties = list(top_df.values)
+    print(f"Selecting {in_args.increment} case(s) from {len(buffer_cases)} candidates")
 
-    ic = class_initializer(ACTIVE_SELECTORS[in_args.method], parameters)
-    adding_cases = ic.run()
-    adding_slices = [i for i in prev_bank_cases if i.split(os.sep)[-2] in adding_cases]
+    parameters = OrderedDict(
+        [
+            ("file_root", in_args.image_root),
+            ("buffer_cases", buffer_cases),
+            ("n_outputs", in_args.increment),
+            ("bank_paths", prev_bank_cases),
+            ("train_paths", prev_train_cases),
+            ("coef", in_args.coef),
+            ("clip", in_args.clip),
+            ("img_vmin", in_args.img_vmin),
+            ("img_vmax", in_args.img_vmax),
+            ("uncertainty", uncertainties),
+        ]
+    )
+
+    selector = class_initializer(ACTIVE_SELECTORS[in_args.method], parameters)
+    adding_cases = set(selector.run())
+    adding_slices = [p for p in prev_bank_cases if p.split(os.sep)[-2] in adding_cases]
+    adding_slice_set = set(adding_slices)
     train_slices = list(chain(prev_train_cases, adding_slices))
-    bank_slices = [i for i in prev_bank_cases if i not in adding_slices]
-    new_train_txt_pth = os.path.join(in_args.txt_save_root, f"id-list_trial-{in_args.stage + 1}_training-0.txt")
-    new_bank_txt_pth = os.path.join(in_args.txt_save_root, f"id-list_trial-{in_args.stage + 1}_databank-0.txt")
-    write_txt(train_slices, new_train_txt_pth)
-    write_txt(bank_slices, new_bank_txt_pth)
+    bank_slices = [p for p in prev_bank_cases if p not in adding_slice_set]
+
+    next_stage = in_args.stage + 1
+    write_txt(train_slices, os.path.join(in_args.txt_save_root, f"id-list_trial-{next_stage}_training-0.txt"))
+    write_txt(bank_slices, os.path.join(in_args.txt_save_root, f"id-list_trial-{next_stage}_databank-0.txt"))
 
 
 def main():
     in_args = get_args()
     random.seed(in_args.seed)
     np.random.seed(in_args.seed)
+
     exp_n = f"stage{in_args.stage}_iter{in_args.iteration}"
     test_root = os.path.join(in_args.pred_save_root, "testing")
     bank_root = os.path.join(in_args.pred_save_root, "databank")
-    prev_train_txt_pth = os.path.join(in_args.txt_save_root, f"id-list_trial-{in_args.stage}_training-0.txt")
-    prev_bank_txt_pth = os.path.join(in_args.txt_save_root, f"id-list_trial-{in_args.stage}_databank-0.txt")
     os.makedirs(in_args.eval_save_root, exist_ok=True)
 
-    prev_train_cases = read_lines(prev_train_txt_pth)
-    prev_bank_cases = read_lines(prev_bank_txt_pth)
-
-    test_cases = [os.path.basename(r) for r in glob(os.path.join(test_root, "*"))]
-    bank_cases = [os.path.basename(r) for r in glob(os.path.join(bank_root, "*"))]
+    prev_train_cases = read_lines(os.path.join(in_args.txt_save_root, f"id-list_trial-{in_args.stage}_training-0.txt"))
+    prev_bank_cases = read_lines(os.path.join(in_args.txt_save_root, f"id-list_trial-{in_args.stage}_databank-0.txt"))
 
     if in_args.mode == "testing":
-        print(f"test cases: {len(test_cases)}")
-        args = [[pt, in_args.threshold, test_root, bank_root, in_args.image_root, in_args.mode, in_args.n_classes] for
-                pt in test_cases]
+        test_cases = [os.path.basename(r) for r in glob(os.path.join(test_root, "*"))]
+        args = [[pt, in_args.threshold, test_root, bank_root, in_args.image_root, in_args.mode, in_args.n_classes] for pt in test_cases]
         testing_mode(args, in_args.eval_save_root, exp_n)
-
-    elif in_args.mode == "databank":
-        print(f"bank cases: {len(bank_cases)}")
-        print(f"clip option: {in_args.clip}, img_vmin: {in_args.img_vmin}, img_vmax: {in_args.img_vmax}")
-        args = [[pt, in_args.threshold, test_root, bank_root, in_args.image_root, in_args.mode, in_args.n_classes] for
-                pt in bank_cases]
-        databank_mode(args, in_args, exp_n, prev_bank_cases, prev_train_cases)
     else:
-        raise NotImplementedError("mode should be either testing or databank")
+        bank_cases = [os.path.basename(r) for r in glob(os.path.join(bank_root, "*"))]
+        args = [[pt, in_args.threshold, test_root, bank_root, in_args.image_root, in_args.mode, in_args.n_classes] for pt in bank_cases]
+        databank_mode(args, in_args, exp_n, prev_bank_cases, prev_train_cases)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
